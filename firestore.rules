@@ -1,0 +1,61 @@
+rules_version = '2';
+service cloud.firestore {
+ match /databases/{db}/documents {
+  function me() { return get(/databases/$(db)/documents/users/$(request.auth.uid)).data; }
+  function staff() { return request.auth != null && me().active == true; }
+  function role(r) { return staff() && me().role in r; }
+  function boss() { return role(['shift','manager','owner']); }
+  function at(o) { return me().role == 'owner' || me().outletId == o; }
+  function sees(c) { return staff() && at(c.outletId) && (boss() || c.createdBy == request.auth.uid || (me().role == 'chef' && c.kitchen)); }
+  function parent(id) { return getAfter(/databases/$(db)/documents/complaints/$(id)).data; }
+
+  match /users/{u} {
+   allow read: if request.auth != null && request.auth.uid == u;
+   allow write: if role(['owner']);
+  }
+  match /outlets/{o} { allow read: if staff(); allow write: if role(['owner']); }
+  match /complaints/{id} {
+   function d() { return request.resource.data; }
+   function logged() { return !exists(/databases/$(db)/documents/complaints/$(id)/timeline/$(d().lastEvent))
+     && getAfter(/databases/$(db)/documents/complaints/$(id)/timeline/$(d().lastEvent)).data.status == d().status; }
+   allow read: if sees(resource.data);
+   allow create: if staff() && at(d().outletId) && d().createdBy == request.auth.uid && d().status == 'New'
+     && d().createdAt == request.time && d().priority in ['P1','P2','P3','P4']
+     && (d().category != 'Food safety' || d().priority in ['P1','P2'])
+     && d().kitchen == (d().category in ['Food quality','Food safety','Order accuracy'])
+     && (d().type != 'Dine-in' || d().table != '') && logged();
+   allow update: if sees(resource.data) && logged()
+     && d().diff(resource.data).affectedKeys().hasOnly(['status','lastEvent','closedAt','rootCause'])
+     && ((resource.data.status == 'New' && d().status == 'Acknowledged')
+      || (resource.data.status in ['Acknowledged','Reopened'] && d().status == 'In Progress')
+      || (resource.data.status == 'In Progress' && d().status == 'Resolved'
+          && getAfter(/databases/$(db)/documents/complaints/$(id)/timeline/$(d().lastEvent)).data.note != '')
+      || (boss() && resource.data.status == 'Resolved' && d().status == 'Closed' && d().closedAt == request.time
+          && (d().priority in ['P3','P4'] || d().rootCause != ''))
+      || (boss() && d().status == 'Reopened' && (resource.data.status == 'Resolved'
+          || (resource.data.status == 'Closed' && request.time < resource.data.closedAt + duration.value(7,'d')))));
+   match /timeline/{e} {
+    allow read: if sees(parent(id));
+    allow create: if sees(parent(id)) && request.resource.data.by == request.auth.uid
+      && request.resource.data.name == me().name && request.resource.data.at == request.time
+      && parent(id).lastEvent == e;
+   }
+   match /evidence/{p} {
+    allow read: if sees(parent(id));
+    allow create: if sees(parent(id)) && parent(id).createdBy == request.auth.uid
+      && p == 'photo' && request.resource.data.image.size() < 900000;
+   }
+  }
+  match /compensations/{id} {
+   allow read: if sees(parent(id));
+   allow create: if sees(parent(id)) && request.resource.data.status == 'Requested'
+     && request.resource.data.requestedBy == request.auth.uid && request.resource.data.amount > 0;
+   allow update: if sees(parent(id)) && boss() && resource.data.status == 'Requested'
+     && resource.data.requestedBy != request.auth.uid
+     && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','decidedBy','decidedAt'])
+     && request.resource.data.status in ['Approved','Rejected']
+     && request.resource.data.decidedBy == request.auth.uid
+     && (me().role == 'owner' || resource.data.amount <= (me().role == 'manager' ? 2000 : 500));
+  }
+ }
+}
